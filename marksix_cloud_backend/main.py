@@ -328,3 +328,12 @@ def smart_selection(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return signal_response(response, snapshot, data)
+
+
+# Provisioned only for the fixed Mark Six Worker release.
+if os.environ.get("MARKSIX_RESEARCH_READ_ORIGIN"):
+    from .research_delivery.render_routes import mount_research_routes
+    from .research_delivery.worker_reader import ORIGIN, WorkerResearchReader
+
+    if os.environ["MARKSIX_RESEARCH_READ_ORIGIN"] == ORIGIN:
+        mount_research_routes(app, WorkerResearchReader(freshness))
