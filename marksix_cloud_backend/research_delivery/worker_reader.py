@@ -1,4 +1,4 @@
-"""Fixed-origin production Mark Six ResearchReader port for the first release."""
+"""Fixed-origin production Mark Six ResearchReader port for consecutive Mark Six releases."""
 from hashlib import sha256
 import json
 import os
@@ -18,10 +18,26 @@ def get(path, limit):
     # The approved Worker accepts curl TLS clients; Python urllib is blocked
     # by this edge configuration. No redirects or caller-supplied origins.
     result = subprocess.run(['curl','-q','--fail','--silent','--proto','=https',
-                             '--max-time','8','--max-filesize',str(limit),ORIGIN+path],
+                             '--max-time','8','--max-filesize',str(limit),'--include',
+                             '--suppress-connect-headers',ORIGIN+path],
                             capture_output=True,timeout=9,check=False)
-    require(result.returncode == 0 and 0 < len(result.stdout) <= limit, 'research_upstream')
-    return result.stdout
+    headers, separator, body = result.stdout.partition(b'\r\n\r\n')
+    require(result.returncode == 0 and bool(separator) and 0 < len(body) <= limit
+            and bool(re.fullmatch(rb'HTTP/[^ ]+ 200(?: [^\r\n]*)?', headers.splitlines()[0])),
+            'research_upstream')
+    etags = [line.partition(b':')[2].strip() for line in headers.splitlines()
+             if line.partition(b':')[0].lower() == b'etag']
+    require(etags == [f'"sha256-{sha256(body).hexdigest()}"'.encode()], 'worker_byte_identity')
+    return body
+
+
+def load_manifest():
+    raw = get('/research/manifest.json',256*1024)
+    manifest = json.loads(raw)
+    validate_manifest(manifest)
+    if manifest['source_backend_revision'] == 1:
+        require(sha256(raw).hexdigest() == MANIFEST_SHA,'initial_manifest_drift')
+    return raw, manifest
 
 
 class WorkerResearchReader:
@@ -43,10 +59,7 @@ class WorkerResearchReader:
                 view, params = None, {}
             else:
                 return self.error(404,'not_found')
-            raw = get('/research/manifest.json',256*1024)
-            require(sha256(raw).hexdigest() == MANIFEST_SHA,'unapproved_research_manifest')
-            manifest = json.loads(raw)
-            validate_manifest(manifest)
+            raw, manifest = load_manifest()
             if url.path == '/research/manifest.json':
                 return 200, raw
             release = manifest['release_id']
@@ -58,12 +71,13 @@ class WorkerResearchReader:
             window = get('/research/'+descriptor['path'],LIMIT)
             require(len(window)==descriptor['bytes'] and sha256(window).hexdigest()==descriptor['sha256'],
                     'research_window_integrity')
+            require(get('/research/manifest.json',256*1024) == raw,'worker_index_changed')
             if match:
                 return 200, window
             event = None
             if os.environ.get('MARKSIX_RESEARCH_UNLOCK_ENABLED') == '1':
-                # The exact Manifest pin is authorized by the PC COMMIT/readback
-                # handoff 345168 and MAC-03 verified formal object receipt.
+                # The private index CAS and immutable objects are verified by the
+                # trusted Worker; projection still binds to live native freshness.
                 event = dict(committed=True,official_verified=True,sequence=manifest['source_backend_revision'],
                              cutoff=manifest['as_of_draw_no'],date=manifest['as_of_date'],
                              source_revision=manifest['source_revision'],source_sha256=manifest['source_sha256'])
@@ -72,5 +86,5 @@ class WorkerResearchReader:
             return self.error(400,'invalid_query')
         except LookupError as e:
             return self.error(404,'not_found') if type(e) is LookupError else self.error(503,'not_ready')
-        except (ValueError,TypeError,StopIteration,OSError,subprocess.TimeoutExpired):
+        except (ValueError,TypeError,StopIteration,IndexError,OSError,subprocess.TimeoutExpired):
             return self.error(503,'not_ready')
