@@ -28,12 +28,14 @@ from .analysis_repository import ANALYSIS_START_DATE, AnalysisDataError, Analysi
 from .statistics_core import WINDOWS, InsufficientHistory, draw_counts_response, missing_numbers_response, snapshot_metadata
 from .statistics_models import DrawCountsResponse, MissingNumbersResponse, OverviewResponse
 
+from .research_delivery.db_identity import router as db_identity_router
 from .research_delivery.managed_publisher import router as managed_publish_router
 from .research_delivery.publisher_identity import authenticated
 
 logger = logging.getLogger(__name__)
 app = FastAPI(title="MarkSix Data API", version="0.1.0")
 app.include_router(managed_publish_router)
+app.include_router(db_identity_router)
 
 
 def get_repository() -> DrawRepository:
