@@ -19,8 +19,7 @@ class WriterLease:
         return cls(owner, int(epoch))
 
     def require(self, cursor, *, bind=False):
-        cursor.execute("""SELECT owner, epoch, expires_at > clock_timestamp() AS live
-                         FROM marksix.central_writer_lease WHERE singleton FOR SHARE""")
+        cursor.execute("SELECT owner,epoch,live FROM marksix.lock_central_writer_lease()")
         state = cursor.fetchone()
         if not state or state['owner'] != self.owner or state['epoch'] != self.epoch or state['live'] is not True:
             raise WriterLeaseRejected()

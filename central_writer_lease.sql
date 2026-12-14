@@ -35,7 +35,13 @@ CREATE CONSTRAINT TRIGGER marksix_central_writer_state_commit
 AFTER INSERT OR UPDATE OR DELETE ON marksix.draw_sync_state
 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
 EXECUTE FUNCTION marksix.require_central_writer_lease();
+CREATE FUNCTION marksix.lock_central_writer_lease()
+RETURNS TABLE(owner text, epoch bigint, live boolean)
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS $$
+    SELECT gate.owner, gate.epoch, gate.expires_at > clock_timestamp()
+    FROM marksix.central_writer_lease AS gate WHERE gate.singleton FOR SHARE
+$$;
+REVOKE ALL ON FUNCTION marksix.lock_central_writer_lease() FROM PUBLIC;
 COMMIT;
--- Grant SELECT (no UPDATE) on the lease row to the existing Mark Six runtime
--- role only, using its verified identity at deployment. Only the authorized
--- coordinator may change the singleton, using expected epoch and DB time.
+-- Grant EXECUTE on lock_central_writer_lease() to the verified runtime role.
+-- Only the authorized coordinator may update the lease singleton.
