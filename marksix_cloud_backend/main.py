@@ -23,6 +23,7 @@ from .analysis_repository import InvalidCutoff, validate_cutoffs
 from .database import DatabaseConfigurationError, DrawRepository
 from .models import Draw, RecentDraws
 from .draw_sync import freshness, source_revision, synchronize
+from .writer_lease import WriterLease, WriterLeaseRejected
 from .analysis_repository import ANALYSIS_START_DATE, AnalysisDataError, AnalysisRepository, AnalysisSnapshot
 from .statistics_core import WINDOWS, InsufficientHistory, draw_counts_response, missing_numbers_response, snapshot_metadata
 from .statistics_models import DrawCountsResponse, MissingNumbersResponse, OverviewResponse
@@ -100,13 +101,22 @@ def draw_freshness(response: Response):
 
 
 @app.post("/api/v1/marksix/admin/catch-up")
-def admin_catch_up(authorization: Annotated[str | None, Header()] = None):
+def admin_catch_up(authorization: Annotated[str | None, Header()] = None,
+                   x_marksix_writer: Annotated[str | None, Header()] = None,
+                   x_marksix_writer_epoch: Annotated[str | None, Header()] = None):
     token = os.getenv("MARKSIX_CATCH_UP_TOKEN", "")
     if not token:
         raise HTTPException(status_code=503, detail="Mark Six catch-up disabled")
     if not compare_digest((authorization or "").encode(), f"Bearer {token}".encode()):
         raise HTTPException(status_code=401, detail="Unauthorized")
-    status, retry = synchronize()
+    try:
+        if os.environ.get('MARKSIX_WRITER_LEASE_REQUIRED') == '1':
+            lease = WriterLease.parse(x_marksix_writer,x_marksix_writer_epoch)
+            status, retry = synchronize(writer_lease=lease)
+        else:
+            status, retry = synchronize()
+    except WriterLeaseRejected:
+        raise HTTPException(status_code=409, detail="Mark Six writer lease rejected") from None
     return JSONResponse(
         status_code={"completed": 200, "in_progress": 202, "cooldown": 429, "retry_later": 503}[status],
         headers={"Retry-After": str(retry)},

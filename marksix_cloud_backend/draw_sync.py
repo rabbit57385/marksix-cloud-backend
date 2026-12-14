@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from .analysis_repository import ANALYSIS_START_DATE, AnalysisSnapshot
 from .database import SELECT_COLUMNS, connect_database, insert_or_compare, row_to_draw
 from .hkjc_client import HkjcError, fetch_draws_by_date_range
+from .writer_lease import WriterLeaseRejected
 
 logger = logging.getLogger(__name__)
 LOCK = 786931651442193
@@ -103,12 +104,14 @@ def fetch_months(start, end, fetch):
     return rows
 
 
-def synchronize(*, fetch=fetch_draws_by_date_range, connect=connect_database):
+def synchronize(*, fetch=fetch_draws_by_date_range, connect=connect_database, writer_lease=None):
     """Bounded official monthly reads and an atomic batch; failures retain prior data."""
     with connect() as connection, connection.cursor() as cursor:
         cursor.execute("SELECT pg_try_advisory_lock(%s) AS acquired", (LOCK,))
         if not cursor.fetchone()["acquired"]:
             return "in_progress", 15
+        if writer_lease is not None:
+            writer_lease.require(cursor)
         state = read_state(cursor)
         now = datetime.now(timezone.utc)
         retry = remaining(state, now)
@@ -116,11 +119,14 @@ def synchronize(*, fetch=fetch_draws_by_date_range, connect=connect_database):
             return "cooldown", retry
         # Persist admission before contacting HKJC. A killed worker releases
         # its session lock but the next worker still respects the cooldown.
-        cursor.execute(
-            f"UPDATE {STATE} SET retry_at=clock_timestamp() + "
-            "(%s * interval '1 second') WHERE singleton",
-            (COOLDOWN,),
-        )
+        with connection.transaction():
+            if writer_lease is not None:
+                writer_lease.require(cursor, bind=True)
+            cursor.execute(
+                f"UPDATE {STATE} SET retry_at=clock_timestamp() + "
+                "(%s * interval '1 second') WHERE singleton",
+                (COOLDOWN,),
+            )
         today = now.astimezone(HONG_KONG).date()
         start = (today - timedelta(days=LOOKBACK)).replace(day=1)
         try:
@@ -144,6 +150,8 @@ def synchronize(*, fetch=fetch_draws_by_date_range, connect=connect_database):
                 for draw in current.draws:
                     if draw.date >= start and draw.draw not in official_by_issue:
                         raise ValueError("Official cohort does not cover stored interval")
+                if writer_lease is not None:
+                    writer_lease.require(cursor, bind=True)
                 for draw in ordered:
                     outcome, _ = insert_or_compare(cursor, draw)
                     if outcome == "conflict":
@@ -157,13 +165,20 @@ def synchronize(*, fetch=fetch_draws_by_date_range, connect=connect_database):
                     "verified_revision=%s, verified_from=%s, verified_through=%s WHERE singleton",
                     (COOLDOWN, revision, revision, start, ordered[-1]["date"]),
                 )
+                if writer_lease is not None:
+                    writer_lease.require(cursor)
+        except WriterLeaseRejected:
+            raise
         except (HkjcError, psycopg.Error, ValidationError, ValueError, RuntimeError) as exc:
-            logger.warning("MarkSix synchronization failed (%s)", type(exc).__name__)
-            cursor.execute(
-                f"UPDATE {STATE} SET last_check_at=clock_timestamp(), last_error='sync_failed', "
-                "retry_at=clock_timestamp() + (%s * interval '1 second') WHERE singleton",
-                (COOLDOWN,),
-            )
+            with connection.transaction():
+                if writer_lease is not None:
+                    writer_lease.require(cursor, bind=True)
+                logger.warning("MarkSix synchronization failed (%s)", type(exc).__name__)
+                cursor.execute(
+                    f"UPDATE {STATE} SET last_check_at=clock_timestamp(), last_error='sync_failed', "
+                    "retry_at=clock_timestamp() + (%s * interval '1 second') WHERE singleton",
+                    (COOLDOWN,),
+                )
             return "retry_later", COOLDOWN
         return "completed", COOLDOWN
 
