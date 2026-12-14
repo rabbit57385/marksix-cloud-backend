@@ -78,10 +78,16 @@ def insert_or_compare(cursor, value: object) -> tuple[str, dict]:
     cursor.execute(INSERT_SQL, params)
     if cursor.fetchone() is not None:
         return "inserted", {}
-    cursor.execute(
-        f"SELECT {SELECT_COLUMNS} FROM marksix.draws WHERE draw = %s FOR SHARE",
-        (draw["draw"],),
-    )
+    if os.getenv("MARKSIX_RESTRICTED_DB_RUNTIME") == "1":
+        cursor.execute(
+            f"SELECT {SELECT_COLUMNS} FROM marksix.runtime_lock_draw(%s)",
+            (draw["draw"],),
+        )
+    else:
+        cursor.execute(
+            f"SELECT {SELECT_COLUMNS} FROM marksix.draws WHERE draw = %s FOR SHARE",
+            (draw["draw"],),
+        )
     existing = cursor.fetchone()
     if existing is None:
         raise RuntimeError("Conflicting draw disappeared before comparison; retry explicitly")
