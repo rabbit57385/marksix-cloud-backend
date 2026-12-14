@@ -34,6 +34,12 @@ def acquire(cursor, owner, expected_epoch, seconds):
         raise WriterLeaseRejected()
     if type(seconds) is not int or not 1 <= seconds <= 900:
         raise WriterLeaseRejected()
+    cursor.execute("SELECT pg_try_advisory_xact_lock(786931651442194) AS acquired")
+    if not cursor.fetchone()["acquired"]:
+        raise WriterLeaseRejected()
+    cursor.execute("SELECT 1 FROM marksix.managed_publish_intent WHERE NOT complete")
+    if cursor.fetchone():
+        raise WriterLeaseRejected()
     cursor.execute("""UPDATE marksix.central_writer_lease
                        SET owner=%s, epoch=epoch+1, expires_at=clock_timestamp()+make_interval(secs => %s)
                        WHERE singleton AND enforced AND epoch=%s AND expires_at<=clock_timestamp()

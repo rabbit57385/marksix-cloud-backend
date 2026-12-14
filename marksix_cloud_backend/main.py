@@ -28,8 +28,12 @@ from .analysis_repository import ANALYSIS_START_DATE, AnalysisDataError, Analysi
 from .statistics_core import WINDOWS, InsufficientHistory, draw_counts_response, missing_numbers_response, snapshot_metadata
 from .statistics_models import DrawCountsResponse, MissingNumbersResponse, OverviewResponse
 
+from .research_delivery.managed_publisher import router as managed_publish_router
+from .research_delivery.publisher_identity import authenticated
+
 logger = logging.getLogger(__name__)
 app = FastAPI(title="MarkSix Data API", version="0.1.0")
+app.include_router(managed_publish_router)
 
 
 def get_repository() -> DrawRepository:
@@ -104,17 +108,22 @@ def draw_freshness(response: Response):
 def admin_catch_up(authorization: Annotated[str | None, Header()] = None,
                    x_marksix_writer: Annotated[str | None, Header()] = None,
                    x_marksix_writer_epoch: Annotated[str | None, Header()] = None):
-    token = os.getenv("MARKSIX_CATCH_UP_TOKEN", "")
-    if not token:
-        raise HTTPException(status_code=503, detail="Mark Six catch-up disabled")
-    if not compare_digest((authorization or "").encode(), f"Bearer {token}".encode()):
-        raise HTTPException(status_code=401, detail="Unauthorized")
     try:
-        if os.environ.get('MARKSIX_WRITER_LEASE_REQUIRED') == '1':
-            lease = WriterLease.parse(x_marksix_writer,x_marksix_writer_epoch)
-            status, retry = synchronize(writer_lease=lease)
+        required = os.getenv("MARKSIX_WRITER_LEASE_REQUIRED") == "1"
+        if os.getenv("MARKSIX_MANAGED_PUBLISH_ENABLED") == "1":
+            if not required:
+                raise HTTPException(503, "Mark Six managed writer disabled")
+            lease = WriterLease.parse(x_marksix_writer, x_marksix_writer_epoch)
+            if not authenticated(authorization, lease.owner):
+                raise HTTPException(401, "Unauthorized")
         else:
-            status, retry = synchronize()
+            token = os.getenv("MARKSIX_CATCH_UP_TOKEN", "")
+            if not token:
+                raise HTTPException(503, "Mark Six catch-up disabled")
+            if not compare_digest((authorization or "").encode(), f"Bearer {token}".encode()):
+                raise HTTPException(401, "Unauthorized")
+            lease = WriterLease.parse(x_marksix_writer, x_marksix_writer_epoch) if required else None
+        status, retry = synchronize(writer_lease=lease) if lease else synchronize()
     except WriterLeaseRejected:
         raise HTTPException(status_code=409, detail="Mark Six writer lease rejected") from None
     return JSONResponse(
