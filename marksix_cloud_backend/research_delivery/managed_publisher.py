@@ -171,8 +171,7 @@ async def publish(release_id: str, action: str, request: Request,
                   authorization: Annotated[str | None, Header()] = None,
                   x_marksix_writer: Annotated[str | None, Header()] = None,
                   x_marksix_writer_epoch: Annotated[str | None, Header()] = None):
-    if (os.getenv("MARKSIX_MANAGED_PUBLISH_ENABLED") != "1"
-            or os.getenv("MARKSIX_WRITER_LEASE_REQUIRED") != "1"):
+    if os.getenv("MARKSIX_MANAGED_PUBLISH_ENABLED") != "1":
         raise HTTPException(503, "publisher_disabled")
     try:
         lease = WriterLease.parse(x_marksix_writer, x_marksix_writer_epoch)

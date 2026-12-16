@@ -112,19 +112,25 @@ def admin_catch_up(authorization: Annotated[str | None, Header()] = None,
                    x_marksix_writer_epoch: Annotated[str | None, Header()] = None):
     try:
         required = os.getenv("MARKSIX_WRITER_LEASE_REQUIRED") == "1"
-        if os.getenv("MARKSIX_MANAGED_PUBLISH_ENABLED") == "1":
-            if not required:
-                raise HTTPException(503, "Mark Six managed writer disabled")
-            lease = WriterLease.parse(x_marksix_writer, x_marksix_writer_epoch)
-            if not authenticated(authorization, lease.owner):
-                raise HTTPException(401, "Unauthorized")
+        if required:
+            if os.getenv("MARKSIX_MANAGED_PUBLISH_ENABLED") == "1":
+                lease = WriterLease.parse(x_marksix_writer, x_marksix_writer_epoch)
+                if not authenticated(authorization, lease.owner):
+                    raise HTTPException(401, "Unauthorized")
+            else:
+                token = os.getenv("MARKSIX_CATCH_UP_TOKEN", "")
+                if not token:
+                    raise HTTPException(503, "Mark Six catch-up disabled")
+                if not compare_digest((authorization or "").encode(), f"Bearer {token}".encode()):
+                    raise HTTPException(401, "Unauthorized")
+                lease = WriterLease.parse(x_marksix_writer, x_marksix_writer_epoch)
         else:
             token = os.getenv("MARKSIX_CATCH_UP_TOKEN", "")
             if not token:
                 raise HTTPException(503, "Mark Six catch-up disabled")
             if not compare_digest((authorization or "").encode(), f"Bearer {token}".encode()):
                 raise HTTPException(401, "Unauthorized")
-            lease = WriterLease.parse(x_marksix_writer, x_marksix_writer_epoch) if required else None
+            lease = None
         status, retry = synchronize(writer_lease=lease) if lease else synchronize()
     except WriterLeaseRejected:
         raise HTTPException(status_code=409, detail="Mark Six writer lease rejected") from None
