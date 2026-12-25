@@ -7,7 +7,8 @@ on:
     - cron: '15 0 * * *'
   workflow_dispatch:
 
-permissions: {}
+permissions:
+  contents: read
 concurrency:
   group: marksix-production-draw-sync
   cancel-in-progress: false
@@ -17,19 +18,14 @@ jobs:
     # Fail closed: both scheduled and manual runs require explicit approval.
     if: ${{ vars.MARKSIX_DRAW_SYNC_ENABLED == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 10
     steps:
-      - name: Run authenticated synchronization once
+      - name: Checkout repository (read-only)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Run authenticated synchronization with fail-closed verification
         env:
           MARKSIX_CATCH_UP_TOKEN: ${{ secrets.MARKSIX_CATCH_UP_TOKEN }}
-        run: |
-          set -eu
-          test -n "$MARKSIX_CATCH_UP_TOKEN"
-          code=$(curl --silent --show-error --proto '=https' --connect-timeout 15 \
-            --max-time 240 --request POST --output /dev/null --write-out '%{http_code}' \
-            --header "Authorization: Bearer $MARKSIX_CATCH_UP_TOKEN" \
-            https://marksix-cloud-backend.onrender.com/api/v1/marksix/admin/catch-up)
-          case "$code" in
-            200|202|429) echo "MarkSix synchronization status: $code" ;;
-            *) echo "MarkSix synchronization failed: HTTP $code"; exit 1 ;;
-          esac
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: python3 -B scripts/marksix_draw_sync_gate.py
