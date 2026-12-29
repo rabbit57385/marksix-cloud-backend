@@ -37,6 +37,7 @@ import time
 from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+import zlib
 
 BASE_ORIGIN = "https://marksix-cloud-backend.onrender.com"
 CATCH_UP_URL = f"{BASE_ORIGIN}/api/v1/marksix/admin/catch-up"
@@ -107,6 +108,12 @@ SAFE_BODY_KEYS = frozenset({"status", "retry_after_seconds"})
 MAX_RETRY_AFTER_BUDGET_SECONDS = 190
 POLL_202_TIMEOUT_SECONDS = 120
 POLL_202_INTERVAL_SECONDS = 10
+MAX_COMPRESSED_BYTES = 131072  # 128 KiB wire cap
+MAX_DECOMPRESSED_BYTES = 524288  # 512 KiB decoded cap
+FORMAL_GET_TIMEOUT_SECONDS = 35.0
+FORMAL_GET_MAX_ATTEMPTS = 2
+FORMAL_GET_COLD_START_RETRY_DELAY_SECONDS = 5.0
+COLD_START_RETRYABLE_STATUSES = frozenset({502, 503, 504})
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -220,6 +227,72 @@ def _is_formal_behind_official(
     return _draw_key(formal_draw_no, formal_draw_date) < _draw_key(off_no, off_date)
 
 
+def decode_http_body_bounded(
+    body_bytes: bytes,
+    headers: Mapping[str, Any],
+    *,
+    max_compressed_bytes: int = MAX_COMPRESSED_BYTES,
+    max_decompressed_bytes: int = MAX_DECOMPRESSED_BYTES,
+    chunk_size: int = 16384,
+) -> Tuple[Optional[bytes], Optional[str]]:
+    """Decode plain or gzip HTTP body using bounded streaming decompression.
+
+    Enforces BOTH compressed wire limit (before decompressing) AND decompressed
+    output limit (incrementally during streaming via zlib `max_length`), so a
+    compressed bomb can never expand unboundedly in memory.
+    """
+    if len(body_bytes) > max_compressed_bytes:
+        return None, "COMPRESSED_TOO_LARGE"
+
+    lower_headers = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+    enc_raw = lower_headers.get("content-encoding", "")
+    enc_tokens = [tok.strip().lower() for tok in enc_raw.split(",") if tok.strip()]
+    has_gzip_magic = len(body_bytes) >= 2 and body_bytes[:2] == b"\x1f\x8b"
+    is_gzip = ("gzip" in enc_tokens) or (not enc_tokens and has_gzip_magic)
+
+    if enc_tokens and any(tok not in ("gzip", "identity") for tok in enc_tokens):
+        return None, "GZIP_ERROR"
+
+    if not is_gzip:
+        if len(body_bytes) > max_decompressed_bytes:
+            return None, "DECOMPRESSED_TOO_LARGE"
+        return body_bytes, None
+
+    decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    out = bytearray()
+    pos = 0
+    total = len(body_bytes)
+    try:
+        while pos < total:
+            chunk = body_bytes[pos : pos + chunk_size]
+            pos += chunk_size
+            remaining = max_decompressed_bytes - len(out)
+            piece = decomp.decompress(chunk, remaining + 1)
+            out.extend(piece)
+            if len(out) > max_decompressed_bytes:
+                return None, "DECOMPRESSED_TOO_LARGE"
+            while decomp.unconsumed_tail:
+                remaining = max_decompressed_bytes - len(out)
+                if remaining <= 0:
+                    return None, "DECOMPRESSED_TOO_LARGE"
+                piece = decomp.decompress(decomp.unconsumed_tail, remaining + 1)
+                out.extend(piece)
+                if len(out) > max_decompressed_bytes:
+                    return None, "DECOMPRESSED_TOO_LARGE"
+                if not piece:
+                    break
+        remaining = max_decompressed_bytes - len(out)
+        tail = decomp.flush(remaining + 1)
+        out.extend(tail)
+        if len(out) > max_decompressed_bytes:
+            return None, "DECOMPRESSED_TOO_LARGE"
+        if not decomp.eof:
+            return None, "GZIP_ERROR"
+    except zlib.error:
+        return None, "GZIP_ERROR"
+    return bytes(out), None
+
+
 def default_http_call(
     method: str,
     url: str,
@@ -235,14 +308,14 @@ def default_http_call(
             return HttpResult(
                 status_code=resp.status,
                 headers={k.lower(): v for k, v in resp.headers.items()},
-                body_bytes=resp.read(65536),
+                body_bytes=resp.read(MAX_COMPRESSED_BYTES + 1),
             )
     except HTTPError as exc:
         with exc:
             return HttpResult(
                 status_code=exc.code,
                 headers={k.lower(): v for k, v in (exc.headers or {}).items()},
-                body_bytes=exc.read(65536),
+                body_bytes=exc.read(MAX_COMPRESSED_BYTES + 1),
             )
     except (URLError, TimeoutError, OSError) as exc:
         return HttpResult(
@@ -255,6 +328,9 @@ def default_http_call(
 
 def fetch_official_latest_draw(
     http_call: Callable[..., HttpResult] = default_http_call,
+    *,
+    max_compressed_bytes: int = MAX_COMPRESSED_BYTES,
+    max_decompressed_bytes: int = MAX_DECOMPRESSED_BYTES,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """Reads latest completed HKJC draw via official GraphQL query (zero weekday assumptions)."""
     payload = json.dumps(
@@ -269,63 +345,136 @@ def fetch_official_latest_draw(
         return None, f"HKJC_TRANSPORT_{res.transport_error}"
     if res.status_code != 200:
         return None, f"HKJC_HTTP_{res.status_code}"
+
+    decoded_bytes, decode_err = decode_http_body_bounded(
+        res.body_bytes,
+        res.headers,
+        max_compressed_bytes=max_compressed_bytes,
+        max_decompressed_bytes=max_decompressed_bytes,
+    )
+    if decode_err is not None or decoded_bytes is None:
+        return None, f"HKJC_{decode_err or 'GZIP_ERROR'}"
+
     try:
-        doc = json.loads(res.body_bytes.decode("utf-8"))
-        rows = (doc.get("data") or {}).get("lotteryDraws") or []
-        if not rows or not isinstance(rows[0], dict) or rows[0].get("status") != "Result":
-            return None, "HKJC_EMPTY_OR_UNSETTLED"
-        row = rows[0]
+        doc = json.loads(decoded_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None, "HKJC_JSON_ERROR"
+
+    if not isinstance(doc, dict):
+        return None, "HKJC_SCHEMA_ERROR"
+    if doc.get("errors"):
+        return None, "HKJC_SCHEMA_ERROR"
+    data = doc.get("data")
+    if not isinstance(data, dict) or not isinstance(data.get("lotteryDraws"), list):
+        return None, "HKJC_SCHEMA_ERROR"
+    rows = data["lotteryDraws"]
+    if not rows:
+        return None, "HKJC_EMPTY_OR_UNSETTLED"
+    row = rows[0]
+    if not isinstance(row, dict):
+        return None, "HKJC_SCHEMA_ERROR"
+    if row.get("status") != "Result":
+        return None, "HKJC_EMPTY_OR_UNSETTLED"
+
+    try:
         year = int(row["year"])
         no = int(row["no"])
-        raw_date = str(row["drawDate"])
-        m = re.match(r"^(\d{4}-\d{2}-\d{2})", raw_date)
-        if not m:
-            return None, "HKJC_BAD_DATE"
-        draw_res = row.get("drawResult") or {}
-        nums = sorted(int(x) for x in draw_res.get("drawnNo", []))
+    except (KeyError, TypeError, ValueError):
+        return None, "HKJC_SCHEMA_ERROR"
+
+    raw_date = row.get("drawDate")
+    if not isinstance(raw_date, str):
+        return None, "HKJC_SCHEMA_ERROR"
+    m = re.match(r"^(\d{4}-\d{2}-\d{2})", raw_date)
+    if not m:
+        return None, "HKJC_BAD_DATE"
+
+    draw_res = row.get("drawResult")
+    if not isinstance(draw_res, dict) or not isinstance(draw_res.get("drawnNo"), list):
+        return None, "HKJC_SCHEMA_ERROR"
+    try:
+        nums = sorted(int(x) for x in draw_res["drawnNo"])
         spec = int(draw_res["xDrawnNo"])
-        if len(nums) != 6 or len(set(nums)) != 6 or spec in nums:
-            return None, "HKJC_INVALID_NUMBERS"
-        return (
-            {
-                "draw": f"{year % 100:02d}/{no:03d}",
-                "date": m.group(1),
-                "numbers": nums,
-                "special_number": spec,
-            },
-            None,
+    except (KeyError, TypeError, ValueError):
+        return None, "HKJC_SCHEMA_ERROR"
+    if (
+        len(nums) != 6
+        or len(set(nums)) != 6
+        or any(not (1 <= n <= 49) for n in nums)
+        or not (1 <= spec <= 49)
+        or spec in nums
+    ):
+        return None, "HKJC_INVALID_NUMBERS"
+    return (
+        {
+            "draw": f"{year % 100:02d}/{no:03d}",
+            "date": m.group(1),
+            "numbers": nums,
+            "special_number": spec,
+        },
+        None,
+    )
+
+
+def _get_json_with_cold_start_retry(
+    http_call: Callable[..., HttpResult],
+    url: str,
+    *,
+    label: str,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    timeout: float = FORMAL_GET_TIMEOUT_SECONDS,
+    max_attempts: int = FORMAL_GET_MAX_ATTEMPTS,
+    retry_delay: float = FORMAL_GET_COLD_START_RETRY_DELAY_SECONDS,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Read-only GET with bounded single retry for Render cold-start wake-up."""
+    last_err = f"{label}_ERR_UNKNOWN"
+    for attempt in range(1, max(1, max_attempts) + 1):
+        res = http_call(
+            "GET",
+            url,
+            headers={"User-Agent": "marksix-sync-gate/1.0", "Accept": "application/json"},
+            timeout=timeout,
         )
-    except Exception:
-        return None, "HKJC_PARSE_ERROR"
+        retryable = (
+            res.transport_error is not None
+            or res.status_code in COLD_START_RETRYABLE_STATUSES
+        )
+        if res.transport_error is None and res.status_code == 200:
+            decoded, dec_err = decode_http_body_bounded(res.body_bytes, res.headers)
+            if dec_err is not None or decoded is None:
+                return None, f"FORMAL_{dec_err}"
+            try:
+                parsed = json.loads(decoded.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return None, "FORMAL_PARSE_ERROR"
+            if not isinstance(parsed, dict):
+                return None, "FORMAL_NON_OBJECT"
+            return parsed, None
+        last_err = f"{label}_ERR_{res.transport_error or res.status_code}"
+        if retryable and attempt < max_attempts:
+            if retry_delay > 0:
+                sleep_fn(retry_delay)
+            continue
+        return None, last_err
+    return None, last_err
 
 
 def fetch_formal_state(
     http_call: Callable[..., HttpResult] = default_http_call,
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], Optional[str]]:
-    f_res = http_call(
-        "GET",
-        FRESHNESS_URL,
-        headers={"User-Agent": "marksix-sync-gate/1.0", "Accept": "application/json"},
-        timeout=25.0,
+    freshness, f_err = _get_json_with_cold_start_retry(
+        http_call, FRESHNESS_URL, label="FRESHNESS", sleep_fn=sleep_fn
     )
-    if f_res.transport_error or f_res.status_code != 200:
-        return None, None, f"FRESHNESS_ERR_{f_res.transport_error or f_res.status_code}"
-    l_res = http_call(
-        "GET",
-        LATEST_URL,
-        headers={"User-Agent": "marksix-sync-gate/1.0", "Accept": "application/json"},
-        timeout=25.0,
+    if f_err is not None or freshness is None:
+        return None, None, f_err
+    latest, l_err = _get_json_with_cold_start_retry(
+        http_call, LATEST_URL, label="LATEST", sleep_fn=sleep_fn
     )
-    if l_res.transport_error or l_res.status_code != 200:
-        return None, None, f"LATEST_ERR_{l_res.transport_error or l_res.status_code}"
-    try:
-        freshness = json.loads(f_res.body_bytes.decode("utf-8"))
-        latest = json.loads(l_res.body_bytes.decode("utf-8"))
-        if not isinstance(freshness, dict) or not isinstance(latest, dict):
-            return None, None, "FORMAL_NON_OBJECT"
-        return freshness, latest, None
-    except Exception:
-        return None, None, "FORMAL_PARSE_ERROR"
+    if l_err is not None or latest is None:
+        return None, None, l_err
+    return freshness, latest, None
 
 
 def _evaluate_post_commit_evidence(
@@ -408,7 +557,7 @@ def run_sync_gate(
         }
 
     # Pre-POST read-only snapshot (baseline for 200/202/uncertain verification)
-    pre_freshness, _, pre_err = fetch_formal_state(http_call)
+    pre_freshness, _, pre_err = fetch_formal_state(http_call, sleep_fn=sleep_fn)
     official_before, official_err = fetch_official_latest_draw(http_call)
 
     post_attempts = 0
@@ -498,7 +647,7 @@ def run_sync_gate(
         if retry_after > 0:
             sleep_fn(retry_after)
         # Re-check formal state before retrying: refuse retry if in-flight or uncertain state
-        mid_f, mid_l, mid_err = fetch_formal_state(http_call)
+        mid_f, mid_l, mid_err = fetch_formal_state(http_call, sleep_fn=sleep_fn)
         if mid_err or mid_f is None:
             return _finalize(1, "HTTP_429_PRE_RETRY_STATE_UNCERTAIN", extra={"read_error": mid_err})
         if mid_f.get("sync_in_progress") is True:
@@ -527,7 +676,7 @@ def run_sync_gate(
 
     # Case 3: Transport error / timeout / uncertain commit — NEVER blindly retry POST; readback first!
     if res.transport_error is not None or res.status_code is None:
-        post_f, post_l, rb_err = fetch_formal_state(http_call)
+        post_f, post_l, rb_err = fetch_formal_state(http_call, sleep_fn=sleep_fn)
         off_now, off_now_err = fetch_official_latest_draw(http_call)
         ok_rb, cls_rb = _evaluate_post_commit_evidence(
             pre_freshness=pre_freshness,
@@ -560,7 +709,7 @@ def run_sync_gate(
         last_f: Optional[Dict[str, Any]] = None
         last_l: Optional[Dict[str, Any]] = None
         while True:
-            last_f, last_l, _ = fetch_formal_state(http_call)
+            last_f, last_l, _ = fetch_formal_state(http_call, sleep_fn=sleep_fn)
             if last_f is not None and last_f.get("sync_in_progress") is False:
                 off_now, off_now_err = fetch_official_latest_draw(http_call)
                 ok_202, cls_202 = _evaluate_post_commit_evidence(
@@ -594,7 +743,7 @@ def run_sync_gate(
     if res.status_code == 200:
         if safe_body.get("status") != "completed":
             return _finalize(1, "HTTP_200_INVALID_RESPONSE_CONTRACT")
-        post_f, post_l, rb_err = fetch_formal_state(http_call)
+        post_f, post_l, rb_err = fetch_formal_state(http_call, sleep_fn=sleep_fn)
         off_now, off_now_err = fetch_official_latest_draw(http_call)
         ok_200, cls_200 = _evaluate_post_commit_evidence(
             pre_freshness=pre_freshness,
